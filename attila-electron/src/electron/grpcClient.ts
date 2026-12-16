@@ -3,7 +3,14 @@ import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { randomUUID } from 'crypto';
-import { spawn } from 'child_process';
+import {
+    sandboxSpawn,
+    ensureSandbox,
+    getWorkspaceDir,
+    SBX_EXIT_TIMEOUT,
+    SBX_EXIT_CANNOT_RUN,
+    SBX_EXIT_NOT_FOUND,
+} from './sandbox.js';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const PROTO_PATH = path.join(dir, '../../attila-grpc/protos/gateway.proto');
@@ -115,21 +122,42 @@ export function runAgent(
     });
 }
 
-function runBash(command: string): Promise<{ output: string; ok: boolean }> {
+const BASH_TIMEOUT_S = 15;
+
+async function runBash(command: string): Promise<{ output: string; ok: boolean }> {
+  try {
+    await ensureSandbox(); // no-op after the first successful call
+  } catch (e) {
+    return { output: `sandbox unavailable: ${(e as Error).message}`, ok: false };
+  }
+
   return new Promise((resolve) => {
-    const child = spawn('bash', ['-lc', command], { cwd: process.cwd() },);
+    const child = sandboxSpawn('bash', ['-lc', command], {
+      cwd: getWorkspaceDir(),
+      timeoutSeconds: BASH_TIMEOUT_S,
+    });
     let output = '';
     const append = (chunk: Buffer) => {
       output = (output + chunk.toString()).slice(0, 8000);
     };
-    child.stdout.on('data', append);
-    child.stderr.on('data', append);
-    const timer = setTimeout(() => {
-      child.kill();
-      resolve({ output: `${output}\n(timed out)`, ok: false });
-    }, 15_000);
+    child.stdout!.on('data', append);
+    child.stderr!.on('data', append);
+
+    // Host-side fallback only; the real timeout is enforced by `timeout` inside the VM.
+    const fallback = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve({ output: `${output}\n(sbx client unresponsive)`, ok: false });
+    }, (BASH_TIMEOUT_S + 10) * 1000);
+
+    child.on('error', (err) => {
+      clearTimeout(fallback);
+      resolve({ output: `${output}\n${err.message}`, ok: false });
+    });
     child.on('close', (code) => {
-      clearTimeout(timer);
+      clearTimeout(fallback);
+      if (code === SBX_EXIT_TIMEOUT) output += '\n(timed out)';
+      else if (code === SBX_EXIT_CANNOT_RUN) output += '\n(sbx could not run the command; is the sandbox healthy?)';
+      else if (code === SBX_EXIT_NOT_FOUND) output += '\n(command not found in sandbox)';
       resolve({ output, ok: code === 0 });
     });
   });

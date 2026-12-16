@@ -19,4 +19,26 @@ export default defineConfig([
       globals: globals.browser,
     },
   },
+  {
+    // All child processes in the main process must go through the sbx microVM.
+    files: ['src/electron/**/*.ts'],
+    ignores: ['src/electron/sandbox.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: 'child_process',
+              message: 'Use sandboxSpawn() from ./sandbox.js so processes run in the sbx microVM.',
+            },
+            {
+              name: 'node:child_process',
+              message: 'Use sandboxSpawn() from ./sandbox.js so processes run in the sbx microVM.',
+            },
+          ],
+        },
+      ],
+    },
+  },
 ])

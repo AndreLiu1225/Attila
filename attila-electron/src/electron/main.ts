@@ -5,6 +5,7 @@ import { getPreloadPath, getUIPath } from './pathResolver.js';
 import { createTray } from './tray.js';
 import { createMenu } from './menu.js';
 import { getHealthResponse, runAgent, getListMessagesReponse } from './grpcClient.js';
+import { ensureSandbox, stopSandbox } from './sandbox.js';
 
 app.on('ready', async () => {
     const mainWindow = new BrowserWindow({
@@ -20,6 +21,13 @@ app.on('ready', async () => {
     }
 
     pollResources(mainWindow);
+
+    // Warm the sbx microVM in the background so the first bash tool call is fast.
+    // Not awaited: a missing/unconfigured sbx must not block the UI. Failures are
+    // also reported per-call via runBash's output.
+    ensureSandbox().catch((err: Error) => {
+        console.error('[sandbox]', err.message);
+    });
 
     ipcMainHandle('getStaticData', () => {
         return getStaticData();
@@ -62,6 +70,7 @@ app.on('ready', async () => {
 
 function handleCloseEvents(mainWindow: BrowserWindow) {
     let willClose = false;
+    let stoppingSandbox = false;
 
     mainWindow.on('close', (e) => {
         if (willClose) {
@@ -74,8 +83,14 @@ function handleCloseEvents(mainWindow: BrowserWindow) {
         }
     });
 
-    app.on('before-quit', () => {
+    app.on('before-quit', (e) => {
         willClose = true;
+        if (stoppingSandbox) {
+            return; // second pass after stopSandbox() resolved; let the quit proceed
+        }
+        stoppingSandbox = true;
+        e.preventDefault();
+        stopSandbox().finally(() => app.quit());
     });
 
     mainWindow.on('show', () => {

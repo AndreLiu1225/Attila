@@ -13,7 +13,7 @@ Attila could be seen as a stepping stone for other developers interested in deve
 
 # Functional Requirements (Implemented)
 - As a user, I'm able to run browser search tasks.
-- As a user, I'm able to ask the agent to run any commands in my working directory.
+- As a user, I'm able to ask the agent to run any commands in my working directory. Commands run inside an isolated Docker Sandboxes microVM, not on the host (see [Sandboxing](#sandboxing)).
 - As a user, I'm able to view my conversation history (partially implemented)
 
 # Database
@@ -90,6 +90,44 @@ LIMIT 5
 
 The tool loop can still grow during the current run. It stops after 10 steps, and the Electron client caps each bash result at 8,000 characters. The five retrieved rows are what keep older history inside a small token budget.
 
+# Sandboxing
+Every child process the Electron main process starts runs inside a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) microVM managed by the `sbx` CLI. When the agent calls the `bash` tool, the command executes in an isolated Linux VM with its own kernel, filesystem, network stack and Docker daemon. The only host directory visible inside the VM is the mounted workspace; everything else on the machine is out of reach, and outbound network goes through the `sbx` policy proxy.
+
+The gRPC server in `attila-grpc/` still runs on the host. It is a service the Electron app connects to, not a process it spawns.
+
+## How it works
+| Piece | Role |
+| --- | --- |
+| `attila-electron/src/electron/sandbox.ts` | Owns the sandbox lifecycle and exposes `sandboxSpawn()`, a drop-in for `child_process.spawn` that runs the command via `sbx exec`. |
+| `ensureSandbox()` | Called on app `ready` and before each tool call. Reattaches to and starts the sandbox named `attila`; if it does not exist yet, creates it with `--cpus 2 -m 2g` and the workspace mounted. Idempotent. |
+| `sandboxSpawn(cmd, args, opts)` | Builds `sbx --no-input exec [-w cwd] [-u user] [-i] [-e K=V…] attila timeout -k 2 N cmd args…`. No PTY is allocated, so stdout and stderr stay separate. |
+| `stopSandbox()` | Called on `before-quit`. The sandbox stops but persists (installed packages, files in the image) until `sbx rm`. |
+| `grpcClient.ts` → `runBash` | Uses `sandboxSpawn('bash', ['-lc', cmd])` with a 15 second limit and the existing 8,000 character output cap. |
+| `attila-electron/eslint.config.js` | Importing `child_process` is an error in `src/electron/**` (except `sandbox.ts`), so new code cannot bypass the sandbox. |
+
+## Behaviour details
+- Timeouts are enforced inside the VM with coreutils `timeout` (exit code `124`). Killing the host-side `sbx` client does not kill the process in the microVM, so the host-side timer is only a fallback.
+- The exit code reported to the agent is that of the sandboxed command, except `125` (sbx could not run it: sandbox missing, daemon down, network policy not initialised) and `127` (command not present in the sandbox image).
+- The sandbox is created from the built-in `shell` kit. If a tool call needs extra software, install it once with `sbx exec -u root attila apt-get install -y …`, or pass a custom `-t <image>` when the sandbox is created.
+- If a command cannot reach the network, check the policy with `sbx policy ls attila` and allow the host.
+
+## Configuration
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `ATTILA_WORKSPACE` | `~/attila-workspace` | Host directory bind-mounted into the sandbox at the same absolute path. Default working directory for commands. |
+| `ATTILA_SBX_PATH` | auto-detected (`/opt/homebrew/bin/sbx`, `/usr/local/bin/sbx`, `/usr/bin/sbx`, then the login shell's `PATH`) | Path to the `sbx` binary. GUI apps launched from Finder or the Dock do not inherit the shell `PATH`. |
+
+The sandbox name is the `SANDBOX_NAME` constant in `sandbox.ts`.
+
+## Useful commands
+`sbx ls` - status of the `attila` sandbox
+
+`sbx exec -it attila bash` - open a shell inside the VM for debugging
+
+`sbx stop attila` - stop it (installed packages and files are kept)
+
+`sbx rm --force attila` - delete it; the app recreates it on next launch
+
 # References
 You may find it useful to replicate this project with these tutorials:
 
@@ -115,6 +153,23 @@ to recompile grpc gateway_pb2 and gateway_pb2_grpc
 # Installation
 `cd attila-grpc`
 `pip install -r requirements.txt`
+
+`cd attila-electron`
+`npm install`
+
+The Electron app also needs the Docker Sandboxes `sbx` CLI (tested with v0.51.0) installed and signed in, and the global network policy initialised once. Without the policy `sbx` prompts interactively, which cannot work from inside Electron:
+
+`sbx login`
+`sbx policy init balanced`
+
+Optional sanity check of the exact flow the app uses:
+
+`mkdir -p ~/attila-workspace`
+`sbx run -d --no-input --name attila shell ~/attila-workspace`
+`sbx exec attila bash -lc 'uname -a; pwd; ls ~/Documents'`
+`sbx stop attila`
+
+The first command should print a Linux kernel string, the workspace path, and a "No such file or directory" error for `~/Documents`, confirming host files are not visible.
 
 # Discussion
 Feel free to head over to the discussions tab or open issues for bugs/feature requests!
