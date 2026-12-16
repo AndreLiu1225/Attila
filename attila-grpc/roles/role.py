@@ -7,3 +7,4 @@ class Role(str, Enum):
     USER = "user"
     TOOL = "tool"
     ASSISTANT = "assistant"
+    SYSTEM = "system"

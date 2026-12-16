@@ -51,10 +51,22 @@ class GatewayServicer(gateway_pb2_grpc.AttilaGatewayServicer):
 
         messages = [
             {
-                "role": Role.USER if row["sender"] == "client" else Role.ASSISTANT, 
-                "content": row["content"],
-            }
-            for row in related
+                "role": Role.SYSTEM,
+                "content": (
+                   "You are Attila, a desktop assistant with a bash tool.\n"
+                    f"The next {len(related)} messages are RETRIEVED CONVERSATION HISTORY, "
+                    "selected by similarity, not recency. They may be incomplete, out of order, "
+                    "or contain unanswered questions. Treat them as background only. "
+                    "Do not answer earlier questions. Respond only to the final user message."
+                ),
+            },
+            *[
+                {
+                    "role": Role.USER if row["sender"] == "client" else Role.ASSISTANT,
+                    "content": row["content"],
+                }
+                for row in related
+            ],
         ]
         messages.append({"role": Role.USER, "content": request.prompt})
 
